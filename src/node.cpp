@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "addrManager.h"
+#include "base58.h"
 #include "blockchain.h"
 #include "blockchainIterator.h"
 #include "config.h"
@@ -245,9 +246,292 @@ void Node::RegisterRPCMethods() {
         result["inbound"] = inbound;
         result["outbound"] = outbound;
         result["address_book_size"] = addrManager.Size();
+        result["address_book_new"] = addrManager.NewSize();
+        result["address_book_tried"] = addrManager.TriedSize();
         result["peers"] = std::move(peersArray);
 
         return result;
+    });
+
+    // returns full block data by hash
+    rpcServer.RegisterMethod("getblock", [this](const json& params) -> json {
+        std::string hashHex = params.value("hash", "");
+        if (hashHex.empty()) throw std::runtime_error("Missing 'hash' parameter");
+
+        std::vector<uint8_t> hash = HexStringToByteArray(hashHex);
+
+        std::lock_guard<std::mutex> lock(blockchainMutex);
+        if (!blockchain) throw std::runtime_error("No blockchain available");
+
+        Block block = blockchain->GetBlock(hash);
+        int32_t height = blockchain->GetBlockHeight(hash);
+
+        json txArray = json::array();
+        for (const Transaction& tx : block.GetTransactions()) {
+            json txObj;
+            txObj["txid"] = ByteArrayToHexString(tx.GetID());
+            txObj["coinbase"] = tx.IsCoinbase();
+
+            json vins = json::array();
+            for (const auto& in : tx.GetVin()) {
+                json vin;
+                vin["txid"] = ByteArrayToHexString(in.GetTxid());
+                vin["vout"] = in.GetVout();
+                vins.push_back(std::move(vin));
+            }
+            txObj["vin"] = std::move(vins);
+
+            json vouts = json::array();
+            for (size_t i = 0; i < tx.GetVout().size(); i++) {
+                const auto& out = tx.GetVout()[i];
+                json vout;
+                vout["n"] = i;
+                vout["value"] = out.GetValue();
+                vout["pubkeyhash"] = ByteArrayToHexString(out.GetPubKeyHash());
+                vouts.push_back(std::move(vout));
+            }
+            txObj["vout"] = std::move(vouts);
+            txArray.push_back(std::move(txObj));
+        }
+
+        return json{{"hash", hashHex},
+                    {"height", height},
+                    {"previoushash", ByteArrayToHexString(block.GetPreviousHash())},
+                    {"timestamp", block.GetTimestamp()},
+                    {"bits", block.GetBits()},
+                    {"nonce", block.GetNonce()},
+                    {"tx_count", block.GetTransactions().size()},
+                    {"tx", std::move(txArray)}};
+    });
+
+    // returns full block data by height
+    rpcServer.RegisterMethod("getblockbyheight", [this](const json& params) -> json {
+        if (!params.contains("height")) throw std::runtime_error("Missing 'height' parameter");
+        int32_t height = params["height"].get<int32_t>();
+
+        std::lock_guard<std::mutex> lock(blockchainMutex);
+        if (!blockchain) throw std::runtime_error("No blockchain available");
+
+        if (height < 0 || height > blockchain->GetChainHeight()) {
+            throw std::runtime_error("Height out of range");
+        }
+
+        std::vector<uint8_t> hash = blockchain->GetBlockHashByHeight(height);
+        if (hash.empty()) {
+            throw std::runtime_error("Block not found at height " + std::to_string(height));
+        }
+
+        // delegate to getblock logic by calling GetBlock directly
+        Block block = blockchain->GetBlock(hash);
+
+        json txArray = json::array();
+        for (const Transaction& tx : block.GetTransactions()) {
+            json txObj;
+            txObj["txid"] = ByteArrayToHexString(tx.GetID());
+            txObj["coinbase"] = tx.IsCoinbase();
+
+            json vins = json::array();
+            for (const auto& in : tx.GetVin()) {
+                json vin;
+                vin["txid"] = ByteArrayToHexString(in.GetTxid());
+                vin["vout"] = in.GetVout();
+                vins.push_back(std::move(vin));
+            }
+            txObj["vin"] = std::move(vins);
+
+            json vouts = json::array();
+            for (size_t i = 0; i < tx.GetVout().size(); i++) {
+                const auto& out = tx.GetVout()[i];
+                json vout;
+                vout["n"] = i;
+                vout["value"] = out.GetValue();
+                vout["pubkeyhash"] = ByteArrayToHexString(out.GetPubKeyHash());
+                vouts.push_back(std::move(vout));
+            }
+            txObj["vout"] = std::move(vouts);
+            txArray.push_back(std::move(txObj));
+        }
+
+        return json{{"hash", ByteArrayToHexString(hash)},
+                    {"height", height},
+                    {"previoushash", ByteArrayToHexString(block.GetPreviousHash())},
+                    {"timestamp", block.GetTimestamp()},
+                    {"bits", block.GetBits()},
+                    {"nonce", block.GetNonce()},
+                    {"tx_count", block.GetTransactions().size()},
+                    {"tx", std::move(txArray)}};
+    });
+
+    // returns transaction details by txid, searches blockchain then mempool
+    rpcServer.RegisterMethod("gettransaction", [this](const json& params) -> json {
+        std::string txidHex = params.value("txid", "");
+        if (txidHex.empty()) throw std::runtime_error("Missing 'txid' parameter");
+
+        // check mempool first (fast)
+        auto mempoolTx = mempool.FindTransaction(txidHex);
+        if (mempoolTx) {
+            const Transaction& tx = *mempoolTx;
+            json vins = json::array();
+            for (const auto& in : tx.GetVin()) {
+                vins.push_back(
+                    {{"txid", ByteArrayToHexString(in.GetTxid())}, {"vout", in.GetVout()}});
+            }
+
+            json vouts = json::array();
+            for (size_t i = 0; i < tx.GetVout().size(); i++) {
+                const auto& out = tx.GetVout()[i];
+                vouts.push_back({{"n", i},
+                                 {"value", out.GetValue()},
+                                 {"pubkeyhash", ByteArrayToHexString(out.GetPubKeyHash())}});
+            }
+
+            return json{{"txid", txidHex},
+                        {"coinbase", tx.IsCoinbase()},
+                        {"confirmations", 0},
+                        {"vin", std::move(vins)},
+                        {"vout", std::move(vouts)}};
+        }
+
+        // search blockchain
+        std::vector<uint8_t> txid = HexStringToByteArray(txidHex);
+
+        std::lock_guard<std::mutex> lock(blockchainMutex);
+        if (!blockchain) throw std::runtime_error("No blockchain available");
+
+        auto [tx, txHeight] = blockchain->FindTransactionWithHeight(txid);
+        int32_t confirmations = blockchain->GetChainHeight() - txHeight + 1;
+
+        json vins = json::array();
+        for (const auto& in : tx.GetVin()) {
+            vins.push_back({{"txid", ByteArrayToHexString(in.GetTxid())}, {"vout", in.GetVout()}});
+        }
+
+        json vouts = json::array();
+        for (size_t i = 0; i < tx.GetVout().size(); i++) {
+            const auto& out = tx.GetVout()[i];
+            vouts.push_back({{"n", i},
+                             {"value", out.GetValue()},
+                             {"pubkeyhash", ByteArrayToHexString(out.GetPubKeyHash())}});
+        }
+
+        return json{{"txid", txidHex},
+                    {"coinbase", tx.IsCoinbase()},
+                    {"blockhash", ByteArrayToHexString(blockchain->GetBlockHashByHeight(txHeight))},
+                    {"blockheight", txHeight},
+                    {"confirmations", confirmations},
+                    {"vin", std::move(vins)},
+                    {"vout", std::move(vouts)}};
+    });
+
+    // returns the balance for an address by scanning the UTXO set
+    rpcServer.RegisterMethod("getbalance", [this](const json& params) -> json {
+        std::string address = params.value("address", "");
+        if (address.empty()) throw std::runtime_error("Missing 'address' parameter");
+        if (!Wallet::ValidateAddress(address))
+            throw std::runtime_error("Invalid address: " + address);
+
+        std::vector<uint8_t> decoded = Base58DecodeStr(address);
+        std::vector<uint8_t> pubKeyHash(decoded.begin() + 1, decoded.end() - ADDRESS_CHECKSUM_LEN);
+
+        std::lock_guard<std::mutex> lock(blockchainMutex);
+        if (!blockchain) throw std::runtime_error("No blockchain available");
+
+        UTXOSet utxoSet(blockchain.get());
+        std::vector<TransactionOutput> utxos = utxoSet.FindUTXO(pubKeyHash);
+
+        int64_t balance = 0;
+        for (const TransactionOutput& out : utxos) {
+            balance += out.GetValue();
+        }
+
+        return json{{"address", address}, {"balance", balance}};
+    });
+
+    // returns all unspent outputs for an address
+    rpcServer.RegisterMethod("listunspent", [this](const json& params) -> json {
+        std::string address = params.value("address", "");
+        if (address.empty()) throw std::runtime_error("Missing 'address' parameter");
+        if (!Wallet::ValidateAddress(address))
+            throw std::runtime_error("Invalid address: " + address);
+
+        std::vector<uint8_t> decoded = Base58DecodeStr(address);
+        std::vector<uint8_t> pubKeyHash(decoded.begin() + 1, decoded.end() - ADDRESS_CHECKSUM_LEN);
+
+        std::lock_guard<std::mutex> lock(blockchainMutex);
+        if (!blockchain) throw std::runtime_error("No blockchain available");
+
+        UTXOSet utxoSet(blockchain.get());
+        std::vector<TransactionOutput> utxos = utxoSet.FindUTXO(pubKeyHash);
+
+        int64_t total = 0;
+        json utxoArray = json::array();
+        for (const TransactionOutput& out : utxos) {
+            utxoArray.push_back({{"value", out.GetValue()},
+                                 {"pubkeyhash", ByteArrayToHexString(out.GetPubKeyHash())}});
+            total += out.GetValue();
+        }
+
+        return json{{"address", address},
+                    {"total", total},
+                    {"count", utxoArray.size()},
+                    {"utxos", std::move(utxoArray)}};
+    });
+
+    // validates an address without needing the wallet
+    rpcServer.RegisterMethod("validateaddress", [](const json& params) -> json {
+        std::string address = params.value("address", "");
+        if (address.empty()) throw std::runtime_error("Missing 'address' parameter");
+
+        bool valid = Wallet::ValidateAddress(address);
+        json result = {{"address", address}, {"isvalid", valid}};
+
+        if (valid) {
+            std::vector<uint8_t> decoded = Base58DecodeStr(address);
+            result["version"] = decoded[0];
+            std::vector<uint8_t> pubKeyHash(decoded.begin() + 1,
+                                            decoded.end() - ADDRESS_CHECKSUM_LEN);
+            result["pubkeyhash"] = ByteArrayToHexString(pubKeyHash);
+        }
+
+        return result;
+    });
+
+    // returns the block hash at a given height
+    rpcServer.RegisterMethod("getblockhash", [this](const json& params) -> json {
+        if (!params.contains("height")) throw std::runtime_error("Missing 'height' parameter");
+        int32_t height = params["height"].get<int32_t>();
+
+        std::lock_guard<std::mutex> lock(blockchainMutex);
+        if (!blockchain) throw std::runtime_error("No blockchain available");
+
+        if (height < 0 || height > blockchain->GetChainHeight()) {
+            throw std::runtime_error("Height out of range");
+        }
+
+        std::vector<uint8_t> hash = blockchain->GetBlockHashByHeight(height);
+        if (hash.empty()) {
+            throw std::runtime_error("Block not found at height " + std::to_string(height));
+        }
+
+        return json{{"height", height}, {"hash", ByteArrayToHexString(hash)}};
+    });
+
+    // returns basic chain info
+    rpcServer.RegisterMethod("getblockchaininfo", [this](const json&) -> json {
+        std::lock_guard<std::mutex> lock(blockchainMutex);
+        if (!blockchain) throw std::runtime_error("No blockchain available");
+
+        int32_t height = blockchain->GetChainHeight();
+        std::string tipHash = ByteArrayToHexString(blockchain->GetTip());
+
+        Block tipBlock = blockchain->GetBlock(blockchain->GetTip());
+
+        return json{{"chain", "main"},
+                    {"blocks", height},
+                    {"bestblockhash", tipHash},
+                    {"difficulty", tipBlock.GetBits()},
+                    {"mediantimepast", tipBlock.GetTimestamp()},
+                    {"syncing", syncing.load()}};
     });
 }
 
@@ -345,7 +629,7 @@ void Node::HandleVerack(PeerState& peerState) {
     // only add if the peer advertised a valid listening port
     // note: it's also checked in the addrmanager
     if (peerAddr.port != 0) {
-        addrManager.Add(peerAddr);
+        addrManager.Add(peerAddr, peerState.peer->GetRemoteAddress());
         GossipAddr(peerAddr, peerState.peer->GetRemoteAddress());
     }
 }
@@ -1076,7 +1360,7 @@ void Node::ConnectToSeed(const std::string& seedIP, uint16_t seedPort) {
         // seed the address manager with this seed's address
         NetAddr seedAddr(NODE_NETWORK, seedIP, seedPort);
         seedAddr.time = static_cast<uint32_t>(std::time(nullptr));
-        addrManager.Add(seedAddr);
+        addrManager.Add(seedAddr, "seed");
 
     } catch (const std::exception& e) {
         std::cerr << "[node] Failed to connect to seed " << seedIP << ":" << seedPort << ": "
@@ -1386,7 +1670,7 @@ void Node::HandleAddr(PeerState& peerState, const std::vector<uint8_t>& payload)
         }
 
         // add all received addresses to our address book
-        addrManager.AddMultiple(addrMsg.GetAddresses());
+        addrManager.AddMultiple(addrMsg.GetAddresses(), peerState.peer->GetRemoteAddress());
 
         // if the addr message contains only 1-2 addresses, then it's a new peer
         // so we relay it's infor to 2 others to help it get known

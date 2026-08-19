@@ -45,17 +45,8 @@ Blockchain::Blockchain() {
 
     tip = std::vector<uint8_t>(tipString.begin(), tipString.end());
 
-    std::vector<uint8_t> heightKey;
-    heightKey.push_back('h');
-    heightKey.insert(heightKey.end(), tip.begin(), tip.end());
-
-    std::string heightString;
-    status = db->Get(leveldb::ReadOptions(), ByteArrayToSlice(heightKey), &heightString);
-    if (!status.ok()) {
-        throw std::runtime_error("Error reading chain height: " + status.ToString());
-    }
-    std::vector<uint8_t> heightBytes(heightString.begin(), heightString.end());
-    tipHeight = static_cast<int32_t>(ReadUint32(heightBytes, 0));
+    // build block index from tip to genesis in memory
+    BuildBlockIndex();
 
     LoadRecentTimestamps();
 }
@@ -167,6 +158,11 @@ Block Blockchain::MineBlock(const std::vector<Transaction>& transactions) {
 
     tip = newHash;
     tipHeight++;
+
+    // update block index in memory
+    BlockIndex* idx = InsertBlockIndex(newBlock, tipHeight);
+    activeChain.push_back(idx);
+
     PushTimestamp(newBlock.GetTimestamp());
     return newBlock;
 }
@@ -235,6 +231,11 @@ void Blockchain::AddBlock(const Block& block) {
 
     tip = blockHash;
     tipHeight++;
+
+    // update block index in memory
+    BlockIndex* idx = InsertBlockIndex(block, tipHeight);
+    activeChain.push_back(idx);
+
     PushTimestamp(block.GetTimestamp());
 }
 
@@ -256,28 +257,18 @@ Block Blockchain::GetBlock(const std::vector<uint8_t>& hash) const {
 
 std::vector<std::vector<uint8_t>> Blockchain::GetBlockHashesAfter(
     const std::vector<uint8_t>& afterHash) const {
-    // walk from tip backwards collecting all hashes
-    std::vector<std::vector<uint8_t>> allHashes;
-    BlockchainIterator bci(tip, db.get());
-
-    while (bci.hasNext()) {
-        Block block = bci.Next();
-        allHashes.push_back(block.GetHash());
+    int32_t afterHeight = GetBlockHeight(afterHash);
+    if (afterHeight < 0) {
+        // peer is on a different chain, we can't help them sync
+        return {};
     }
 
-    // we now have newest first, reverse to get oldest first
-    std::reverse(allHashes.begin(), allHashes.end());
-
-    // find afterHash in the list
-    for (size_t i = 0; i < allHashes.size(); i++) {
-        if (allHashes[i] == afterHash) {
-            // return everything after this position
-            return std::vector<std::vector<uint8_t>>(allHashes.begin() + i + 1, allHashes.end());
-        }
+    std::vector<std::vector<uint8_t>> result;
+    for (int32_t h = afterHeight + 1; h < static_cast<int32_t>(activeChain.size()); h++) {
+        result.push_back(activeChain[static_cast<size_t>(h)]->hash);
     }
 
-    // if no hash is found then the peer is on a different chain, we can't help them sync
-    return {};
+    return result;
 }
 
 std::map<std::string, TXOutputs> Blockchain::FindUTXO() {
@@ -457,19 +448,79 @@ BlockchainIterator Blockchain::Iterator() const { return BlockchainIterator(tip,
 int32_t Blockchain::GetChainHeight() const { return tipHeight; }
 
 int32_t Blockchain::GetBlockHeight(const std::vector<uint8_t>& hash) const {
-    std::vector<uint8_t> heightKey;
-    heightKey.push_back('h');
-    heightKey.insert(heightKey.end(), hash.begin(), hash.end());
+    std::string hexHash = ByteArrayToHexString(hash);
+    auto it = mapBlockIndex.find(hexHash);
+    if (it == mapBlockIndex.end()) return -1;
+    return it->second->height;
+}
 
-    std::string heightString;
-    leveldb::Status status =
-        db->Get(leveldb::ReadOptions(), ByteArrayToSlice(heightKey), &heightString);
-    if (!status.ok()) {
-        return -1;
+std::vector<uint8_t> Blockchain::GetBlockHashByHeight(int32_t height) const {
+    if (height < 0 || height >= static_cast<int32_t>(activeChain.size())) {
+        return {};
+    }
+    return activeChain[static_cast<size_t>(height)]->hash;
+}
+
+const BlockIndex* Blockchain::GetBlockIndex(const std::vector<uint8_t>& hash) const {
+    std::string hexHash = ByteArrayToHexString(hash);
+    auto it = mapBlockIndex.find(hexHash);
+    if (it == mapBlockIndex.end()) return nullptr;
+    return it->second.get();
+}
+
+BlockIndex* Blockchain::InsertBlockIndex(const Block& block, int32_t height) {
+    std::string hexHash = ByteArrayToHexString(block.GetHash());
+
+    // already exists
+    auto it = mapBlockIndex.find(hexHash);
+    if (it != mapBlockIndex.end()) return it->second.get();
+
+    auto idx = std::make_unique<BlockIndex>();
+    idx->hash = block.GetHash();
+    idx->previousHash = block.GetPreviousHash();
+    idx->height = height;
+    idx->timestamp = block.GetTimestamp();
+    idx->bits = block.GetBits();
+    idx->nonce = block.GetNonce();
+    idx->txCount = block.GetTransactions().size();
+
+    // link parent
+    std::string prevHex = ByteArrayToHexString(block.GetPreviousHash());
+    auto prevIt = mapBlockIndex.find(prevHex);
+    if (prevIt != mapBlockIndex.end()) {
+        idx->prev = prevIt->second.get();
     }
 
-    std::vector<uint8_t> heightBytes(heightString.begin(), heightString.end());
-    return static_cast<int32_t>(ReadUint32(heightBytes, 0));
+    BlockIndex* raw = idx.get();
+    mapBlockIndex[hexHash] = std::move(idx);
+    return raw;
+}
+
+void Blockchain::BuildBlockIndex() {
+    // walk from tip to genesis, collecting blocks in reverse
+    std::vector<Block> chain;
+    std::vector<uint8_t> current = tip;
+    static const std::vector<uint8_t> zeroHash(32, 0);
+
+    while (current != zeroHash) {
+        Block block = GetBlock(current);
+        chain.push_back(std::move(block));
+        current = chain.back().GetPreviousHash();
+    }
+
+    // reverse so genesis is first
+    std::reverse(chain.begin(), chain.end());
+
+    tipHeight = static_cast<int32_t>(chain.size()) - 1;
+    activeChain.reserve(chain.size());
+
+    for (size_t i = 0; i < chain.size(); i++) {
+        BlockIndex* idx = InsertBlockIndex(chain[i], static_cast<int32_t>(i));
+        activeChain.push_back(idx);
+    }
+
+    std::cout << "[blockchain] Built in-memory block index: " << activeChain.size()
+              << " blocks (height " << tipHeight << ")" << std::endl;
 }
 
 void Blockchain::LoadRecentTimestamps() {
@@ -503,36 +554,33 @@ int64_t Blockchain::GetMedianTimePast() const {
 
 int32_t Blockchain::GetNextWorkRequired(int32_t nextBlockHeight) const {
     // during genesis creation path
-    if (tip.empty() || tip == std::vector<uint8_t>(32, 0)) {
+    if (tip.empty() || tip == std::vector<uint8_t>(32, 0) || activeChain.empty()) {
         return Consensus::INITIAL_BITS;
     }
 
-    Block tipBlock = GetBlock(tip);
+    const BlockIndex* tipIdx = activeChain.back();
 
     // after some time we need to adjust the difficulty of the next blocks
     if (nextBlockHeight % Consensus::RETARGET_INTERVAL != 0) {
-        return tipBlock.GetBits();
+        return tipIdx->bits;
     }
 
-    // walk back RETARGET_INTERVAL − 1 steps to find the anchor block
-    std::vector<uint8_t> anchorHash = tip;
+    // walk back RETARGET_INTERVAL − 1 steps using block index in memory
+    const BlockIndex* anchorIdx = tipIdx;
     for (int32_t i = 0; i < Consensus::RETARGET_INTERVAL - 1; ++i) {
-        Block b = GetBlock(anchorHash);
-        anchorHash = b.GetPreviousHash();
-        // a redundancy check to ensure no issues
-        if (anchorHash == std::vector<uint8_t>(32, 0)) {
-            return tipBlock.GetBits();
+        if (!anchorIdx->prev) {
+            return tipIdx->bits;
         }
+        anchorIdx = anchorIdx->prev;
     }
-    Block anchorBlock = GetBlock(anchorHash);
 
-    int64_t actualTimespan = tipBlock.GetTimestamp() - anchorBlock.GetTimestamp();
+    int64_t actualTimespan = tipIdx->timestamp - anchorIdx->timestamp;
 
     // 4x adjustment cap to prevent any extreme changes
     actualTimespan = std::max(actualTimespan, Consensus::TARGET_TIMESPAN / 4);
     actualTimespan = std::min(actualTimespan, Consensus::TARGET_TIMESPAN * 4);
 
-    int32_t oldBits = tipBlock.GetBits();
+    int32_t oldBits = tipIdx->bits;
 
     // oldTarget = 1 << (256 − oldBits)
     // newTarget = oldTarget × actualTimespan / TARGET_TIMESPAN

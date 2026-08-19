@@ -9,9 +9,11 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "block.h"
+#include "blockIndex.h"
 #include "blockchainIterator.h"
 #include "config.h"
 #include "transaction.h"
@@ -25,7 +27,14 @@ class Blockchain {
         int32_t tipHeight{0};             // height of tip, cached in memory and persisted to DB
         std::unique_ptr<leveldb::DB> db;  // leveldb for storing blocks (persistency)
 
-        // cached timestamps of the last MEDIAN_TIME_SPAN blocks
+        // all known blocks keyed by hex hash
+        std::unordered_map<std::string, std::unique_ptr<BlockIndex>> mapBlockIndex;
+        std::vector<BlockIndex*> activeChain;
+
+        void BuildBlockIndex();
+
+        BlockIndex* InsertBlockIndex(const Block& block, int32_t height);
+
         std::deque<int64_t> recentTimestamps;
         void PushTimestamp(int64_t ts);
         void LoadRecentTimestamps();
@@ -55,6 +64,12 @@ class Blockchain {
 
         // height of any block by hash and -1 if not found
         int32_t GetBlockHeight(const std::vector<uint8_t>& hash) const;
+
+        // hash of the block at the given height, empty if not found
+        std::vector<uint8_t> GetBlockHashByHeight(int32_t height) const;
+
+        // direct access to the block index entry
+        const BlockIndex* GetBlockIndex(const std::vector<uint8_t>& hash) const;
 
         int32_t GetNextWorkRequired(int32_t nextBlockHeight) const;
 
